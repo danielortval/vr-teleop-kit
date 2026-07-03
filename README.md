@@ -249,7 +249,9 @@ changes.
 - **URDF path**: `DK1_URDF` env var or `urdf_path` in the config. The
   URDF lives in the [trlc-dk1
   repo](https://github.com/robot-learning-co/trlc-dk1) and is not
-  vendored here.
+  vendored here. (The YAM arm differs — its URDF *is* vendored, at
+  `URDF/yam_pro_urdf_with_linear_gripper/`, so `robot="yam"` needs no env
+  var; see [ADR 0001](docs/adr/0001-vendor-yam-urdf.md).)
 - **`r_calib`** (config): the fixed rotation from the Quest's
   `local-floor` world frame into the arm base frame. The default assumes
   the operator faces the robot's front; if your mounting differs,

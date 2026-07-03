@@ -18,13 +18,13 @@ below — porting to a new arm means adding an entry there, not rewriting
 the site-construction logic. See the README's "Adapting to a different
 arm" section for how to derive a new entry's offsets from its URDF.
 
-The URDF itself is deliberately NOT vendored for either robot:
-  DK1  — clone https://github.com/robot-learning-co/trlc-dk1 and point
-         at `urdf/follower/TRLC-DK1-Follower.urdf`, via `DK1_URDF`.
-  YAM  — a flat, self-contained URDF with the crank_4310 gripper attached
-         (arm kinematics/meshes from i2rt-robotics/i2rt, gripper flattened
-         from BirhanuShimelis/i2rt_ros2_jazzy's xacro) — point `YAM_URDF`
-         at .../yam_description/urdf/yam_with_gripper.urdf.
+URDF provenance differs per robot (see docs/adr/0001-vendor-yam-urdf.md):
+  DK1  — NOT vendored: clone https://github.com/robot-learning-co/trlc-dk1
+         and point at `urdf/follower/TRLC-DK1-Follower.urdf`, via `DK1_URDF`.
+  YAM  — vendored in-repo at URDF/yam_pro_urdf_with_linear_gripper/. This is
+         the YAM Pro arm with a linear (parallel-jaw) two-finger gripper.
+         `robot="yam"` uses it by default (no env var needed); `YAM_URDF` or
+         an explicit path still override.
 
 The IK math itself lives in decoupled_ik.py.
 """
@@ -41,12 +41,20 @@ import numpy as np
 # Environment variable consulted when no explicit URDF path is given.
 DK1_URDF_ENV = "DK1_URDF"
 
+# Repo root (…/vr-teleop-kit), used to locate vendored URDFs. This file is
+# src/vr_teleop_kit/ik/model.py, so the root is four parents up.
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
 
 @dataclass(frozen=True)
 class RobotIKConfig:
     """Per-robot geometry needed to build the tool0 / j4_anchor sites."""
 
     urdf_env: str                  # env var consulted when no explicit path given
+    # Vendored URDF shipped in-repo, used when neither an explicit path nor
+    # the env var is set. None for robots whose URDF is not vendored (DK1).
+    # See docs/adr/0001-vendor-yam-urdf.md.
+    default_urdf: Path | None
     tool_parent_body: str          # body the tool0 site attaches to
     tool_offset_xyz: np.ndarray    # tool0 pos in the parent body's frame (m)
     tool_offset_quat: np.ndarray   # tool0 orientation, wxyz, in the parent body's frame
@@ -83,6 +91,7 @@ DEFAULT_Q_REST = np.array([0.0, np.pi / 2, np.pi / 2, 0.0, 0.0, 0.0])
 
 DK1_CONFIG = RobotIKConfig(
     urdf_env=DK1_URDF_ENV,
+    default_urdf=None,  # DK1 URDF is not vendored — see ADR 0001
     tool_parent_body="link6-7",
     tool_offset_xyz=TOOL0_OFFSET_XYZ,
     tool_offset_quat=rpy_to_wxyz(TOOL0_OFFSET_RPY),
@@ -94,30 +103,44 @@ DK1_CONFIG = RobotIKConfig(
     gripper_qpos_signs=(1.0, 1.0),
 )
 
-# YAM + crank_4310 gripper (yam_description/urdf/yam_with_gripper.urdf — see
-# module docstring for provenance). Unlike the bare-arm-only yam.urdf, this
-# URDF ships a `grasp_point` fixed frame (child of link_6, offset (0,0,0.1347)
-# with zero rotation — the point directly between the fingertips) plus real
-# gripper joints, so tool0 is read straight off the URDF instead of being
-# composed from separate gripper-mount config. Gripper: `gripper_joint`
-# (prismatic, left finger, range [0, 0.04] = open->closed) and
-# `right_finger_joint` (mimic, multiplier -1) — hence the (1, -1) sign pair
-# below so the sim-viewer mirrors both fingers in the directions the URDF's
-# own mimic relationship expects. j4_anchor sits on link_3, 10 cm past
-# joint4's pivot — joint4 origin in link_3's frame is (-0.245,-0.06,0).
+# YAM Pro + linear (parallel-jaw) two-finger gripper, vendored in-repo at
+# URDF/yam_pro_urdf_with_linear_gripper/ (see ADR 0001). This is the same
+# i2rt YAM 6-DoF arm as before, but a different variant: bodies are named
+# `base`/`link1..link5`/`gripper` (not `link_1..link_6`), and there is no
+# `grasp_point` frame, so tool0 is composed here rather than read off the URDF.
+#   tool0     — attached to `gripper`, offset 9.7 cm along the gripper's -z
+#               (finger-extension) axis, i.e. the point between the fingertips;
+#               finger origins sit at z=-0.0546 and the tips reach ~-0.10.
+#               Quat (0,1,0,0) = π about x, flipping the gripper's inward -z
+#               into an approach axis that points OUT (matches the old yam /
+#               DK1 z-out convention so hand-roll maps to gripper-roll in the
+#               same sense). Clutch-relative, so it's refinable at first teleop.
+#   j4_anchor — on `link3`, 10 cm past joint4's pivot: joint4 origin in link3's
+#               frame is (0.060,-0.245,-0.002), extended 0.1 m along that dir.
+# Gripper: `joint7` (left) and `joint8` (right) are independent prismatic
+# fingers, both range [-0.0475, 0] and both closing at -0.0475 (no URDF mimic),
+# so open=0 / closed=-0.0475 and the sign pair is (1, 1) — unlike the old
+# crank_4310 variant whose mimic multiplier forced (1, -1).
 YAM_URDF_ENV = "YAM_URDF"
+YAM_VENDORED_URDF = (
+    REPO_ROOT
+    / "URDF"
+    / "yam_pro_urdf_with_linear_gripper"
+    / "yam_pro_urdf_with_linear_gripper.urdf"
+)
 
 YAM_CONFIG = RobotIKConfig(
     urdf_env=YAM_URDF_ENV,
-    tool_parent_body="link_6",
-    tool_offset_xyz=np.array([0.0, 0.0, 0.1347]),
-    tool_offset_quat=np.array([1.0, 0.0, 0.0, 0.0]),
-    anchor_parent_body="link_3",
-    anchor_pos=np.array([-0.3421, -0.0838, 0.0]),
+    default_urdf=YAM_VENDORED_URDF,
+    tool_parent_body="gripper",
+    tool_offset_xyz=np.array([0.0, 0.0, -0.097]),
+    tool_offset_quat=np.array([0.0, 1.0, 0.0, 0.0]),
+    anchor_parent_body="link3",
+    anchor_pos=np.array([0.0838, -0.3421, -0.0029]),
     rest_qpos=np.array([0.0, np.pi / 2, np.pi / 2, 0.0, 0.0, 0.0]),
     gripper_qpos_open=0.0,
-    gripper_qpos_closed=0.04,
-    gripper_qpos_signs=(1.0, -1.0),
+    gripper_qpos_closed=-0.0475,
+    gripper_qpos_signs=(1.0, 1.0),
 )
 
 ROBOT_CONFIGS: dict[str, RobotIKConfig] = {
@@ -131,9 +154,10 @@ def resolve_urdf_path(
     robot_config: RobotIKConfig = DK1_CONFIG,
 ) -> Path:
     """Resolve the URDF path for `robot_config`: an explicit argument wins,
-    otherwise `robot_config.urdf_env`. Raises with setup instructions when
-    neither is configured or the file is missing."""
-    raw = explicit or os.environ.get(robot_config.urdf_env)
+    then `robot_config.urdf_env`, then the vendored `robot_config.default_urdf`
+    (if any). Raises with setup instructions when none is configured or the
+    resolved file is missing."""
+    raw = explicit or os.environ.get(robot_config.urdf_env) or robot_config.default_urdf
     if not raw:
         raise FileNotFoundError(
             f"No URDF configured. Pass urdf_path=... or set the "
