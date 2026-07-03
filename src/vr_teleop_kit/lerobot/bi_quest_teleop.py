@@ -78,7 +78,7 @@ except ImportError as e:  # pragma: no cover
     ) from e
 
 from ..core.pose_mapping import ClutchPoseMapper
-from ..ik.model import DEFAULT_Q_REST
+from ..ik.model import DEFAULT_Q_REST, ROBOT_CONFIGS
 from ..ik.decoupled_ik import DecoupledIKSolver
 
 logger = logging.getLogger(__name__)
@@ -113,11 +113,9 @@ NQ = 8  # arm (6) + 2 gripper-finger sliders
 # (typically the cloudflared tunnel) stalls and then floods.
 XR_FRAME_STALE_TIMEOUT_S = 0.2
 
-# Gripper prismatic range from the URDF (`gripper_left`, `gripper_right`).
-# Both fingers share the same qpos scale: -0.045 = closed (fingers converge),
-# 0.001 = barely open. Trigger=0 → open (upper), trigger=1 → closed (lower).
-GRIPPER_QPOS_OPEN = 0.001
-GRIPPER_QPOS_CLOSED = -0.045
+# Gripper prismatic range (open/closed qpos + per-finger sign) now lives on
+# each robot's RobotIKConfig (ik/model.py) — was hardcoded here for DK1
+# only, see RobotIKConfig.gripper_qpos_open/closed/signs.
 
 
 def _yaw_from_quat_xyzw(q_xyzw) -> float:
@@ -153,9 +151,14 @@ class BiQuestTeleoperatorConfig(TeleoperatorConfig):
     ws_url: str = "ws://127.0.0.1:8443/ws"
     publish_ik_state: bool = True
     connect_timeout_s: float = 5.0
-    # Path to the DK1 follower URDF (deliberately not vendored — clone
-    # github.com/robot-learning-co/trlc-dk1). Empty string falls
-    # back to the DK1_URDF environment variable.
+    # Which arm's IK geometry to build (see ik/model.py ROBOT_CONFIGS):
+    # "dk1" or "yam". Selects the tool0/j4_anchor site placement; does not
+    # change the action-dict schema (still {side}_joint_{1..6}.pos +
+    # {side}_gripper.pos for both).
+    robot: str = "dk1"
+    # Path to the arm's URDF (deliberately not vendored — see ik/model.py
+    # for where to clone it from). Empty string falls back to that robot's
+    # URDF env var (DK1_URDF / YAM_URDF).
     urdf_path: str = ""
     # 3x3 rotation (row-major) taking Quest world vectors into the arm
     # base frame. See DEFAULT_R_CALIB above for the convention and the
@@ -265,6 +268,14 @@ class BiQuestTeleoperator(Teleoperator):
         super().__init__(config)
         self.config = config
 
+        if config.robot not in ROBOT_CONFIGS:
+            raise ValueError(
+                f"BiQuestTeleoperatorConfig.robot must be one of {sorted(ROBOT_CONFIGS)}, "
+                f"got {config.robot!r}"
+            )
+        robot_config = ROBOT_CONFIGS[config.robot]
+        self._robot_config = robot_config
+
         self._r_calib = np.asarray(config.r_calib, dtype=float)
         if self._r_calib.shape != (3, 3):
             raise ValueError(
@@ -295,6 +306,7 @@ class BiQuestTeleoperator(Teleoperator):
             qpos_init[:ARM_DOFS] = q_rest
             arm_solver = DecoupledIKSolver(
                 urdf_path=config.urdf_path or None,
+                robot_config=robot_config,
                 lam_pos=config.lam,
                 lam0=config.lam0,
                 w0=config.w0,
@@ -638,9 +650,11 @@ class BiQuestTeleoperator(Teleoperator):
                 if gkey in obs:
                     g = float(np.clip(obs[gkey], 0.0, 1.0))
                     arm["trigger"] = g
-                    grip_qpos = GRIPPER_QPOS_OPEN + g * (GRIPPER_QPOS_CLOSED - GRIPPER_QPOS_OPEN)
-                    arm["qpos"][6] = grip_qpos
-                    arm["qpos"][7] = grip_qpos
+                    rc = self._robot_config
+                    grip_qpos = rc.gripper_qpos_open + g * (rc.gripper_qpos_closed - rc.gripper_qpos_open)
+                    s0, s1 = rc.gripper_qpos_signs
+                    arm["qpos"][6] = s0 * grip_qpos
+                    arm["qpos"][7] = s1 * grip_qpos
                 # Cancel any in-flight go-home rest ramp: it has no
                 # ``engaged`` guard, so a ramp started before the handoff
                 # would keep overwriting ``qpos[:6]`` and clobber the seed
@@ -720,7 +734,7 @@ class BiQuestTeleoperator(Teleoperator):
         state. Used by every re-anchor path — rising-edge engage,
         stale-recovery, precision-scale toggle, rest-ramp completion —
         same math, different log label."""
-        ee_pos, ee_quat = arm["solver"].fk(arm["qpos"])
+        ee_pos, ee_quat = arm["solver"].fk(arm["qpos"][:ARM_DOFS])
         j4_pos = arm["solver"].j4_anchor_xpos()
         if yaw_now is not None:
             R_engage = self._r_calib @ _R_y(-yaw_now)
@@ -851,9 +865,11 @@ class BiQuestTeleoperator(Teleoperator):
         # trigger pressure outside an active intervention.
         if arm["engaged"]:
             arm["trigger"] = trigger
-            grip_qpos = GRIPPER_QPOS_OPEN + trigger * (GRIPPER_QPOS_CLOSED - GRIPPER_QPOS_OPEN)
-            arm["qpos"][6] = grip_qpos
-            arm["qpos"][7] = grip_qpos
+            rc = self._robot_config
+            grip_qpos = rc.gripper_qpos_open + trigger * (rc.gripper_qpos_closed - rc.gripper_qpos_open)
+            s0, s1 = rc.gripper_qpos_signs
+            arm["qpos"][6] = s0 * grip_qpos
+            arm["qpos"][7] = s1 * grip_qpos
 
         # Per-arm "go home" ramp owns qpos while active: linearly interpolate
         # qpos[:6] from start → rest target over rest_ramp_duration_s, then
@@ -881,11 +897,11 @@ class BiQuestTeleoperator(Teleoperator):
         # If engaged, drive arm IK toward the controller-relative target.
         # The current EE pose enables the mapper's reach limits (FK at the
         # last commanded qpos; solve() re-runs FK at the seed anyway).
-        ee_pos_now, ee_quat_now = arm["solver"].fk(arm["qpos"])
+        ee_pos_now, ee_quat_now = arm["solver"].fk(arm["qpos"][:ARM_DOFS])
         out = arm["mapper"].target(pos, quat_wxyz, ee_pos_now, ee_quat_now)
         if out is not None:
             tgt_pos, tgt_quat = out
-            arm["qpos"][:ARM_DOFS] = arm["solver"].solve(tgt_pos, tgt_quat, arm["qpos"])
+            arm["qpos"][:ARM_DOFS] = arm["solver"].solve(tgt_pos, tgt_quat, arm["qpos"][:ARM_DOFS])
 
             # Haptic feedback: take the max of four signals, all 0..1.
             #  (a) limit_pressure (rad): joints clipped into their stops

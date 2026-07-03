@@ -1,4 +1,5 @@
-"""Decoupled IK for the TRLC-DK1 arm — strict joint decoupling.
+"""Decoupled IK for 6-DoF arms with a spherical wrist (TRLC-DK1, YAM) —
+strict joint decoupling.
 
 Joints 1-3 satisfy position; joints 4-6 satisfy orientation. Both
 sub-problems are one damped-least-squares step per call, warm-started
@@ -36,12 +37,12 @@ import mujoco
 import numpy as np
 
 try:
-    from .model import build_model_with_tool0_site
+    from .model import DK1_CONFIG, RobotIKConfig, build_model_with_tool0_site
 except ImportError:  # allow running this file directly as a script
     import sys as _sys
     from pathlib import Path as _Path
     _sys.path.insert(0, str(_Path(__file__).resolve().parents[2]))
-    from vr_teleop_kit.ik.model import build_model_with_tool0_site
+    from vr_teleop_kit.ik.model import DK1_CONFIG, RobotIKConfig, build_model_with_tool0_site
 
 
 def _quat_wxyz_to_R(q: np.ndarray) -> np.ndarray:
@@ -51,7 +52,8 @@ def _quat_wxyz_to_R(q: np.ndarray) -> np.ndarray:
 
 
 class DecoupledIKSolver:
-    """Decoupled IK for TRLC-DK1.
+    """Decoupled IK for a 6-DoF arm (defaults to TRLC-DK1; pass
+    `robot_config=YAM_CONFIG` for YAM — see ik/model.py).
 
     Holds a mujoco model with the tool0 site, plus cached site/body-id
     lookups. `solve()` is the main entry point.
@@ -96,6 +98,7 @@ class DecoupledIKSolver:
     def __init__(
         self,
         urdf_path: Path | None = None,
+        robot_config: RobotIKConfig = DK1_CONFIG,
         lam_pos: float = 0.05,
         lam0: float = 0.15,
         w0: float = 0.05,
@@ -124,7 +127,7 @@ class DecoupledIKSolver:
             else np.asarray(max_dq_per_joint, dtype=float).reshape(6).copy()
         )
 
-        self.model, self.data = build_model_with_tool0_site(urdf_path)
+        self.model, self.data = build_model_with_tool0_site(urdf_path, robot_config)
         # Joint limits straight from the compiled model (i.e. the URDF) —
         # nothing transcribed by hand.
         self.joint_limits = self.model.jnt_range[:6].copy()

@@ -48,6 +48,8 @@ def main() -> None:
     ap.add_argument("--id", default="vr-teleop-sim",
                     help="teleop id stamped into ik_state broadcasts; pair with "
                          "viewer_client --from-id to run several sims side by side")
+    ap.add_argument("--robot", choices=("dk1", "yam"), default="dk1",
+                    help="which arm's IK geometry to build (default: dk1).")
     add_ik_cli_args(ap)
     args = ap.parse_args()
 
@@ -73,6 +75,7 @@ def main() -> None:
     teleop = BiQuestTeleoperator(BiQuestTeleoperatorConfig(
         id=args.id,
         ws_url=args.ws_url,
+        robot=args.robot,
         rest_qpos_left=rest_left,
         rest_qpos_right=rest_right,
         **ik_overrides,

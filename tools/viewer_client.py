@@ -64,7 +64,7 @@ import mujoco.viewer  # noqa: E402
 import numpy as np  # noqa: E402
 import websockets  # noqa: E402
 
-from vr_teleop_kit.ik.model import build_model_with_tool0_site  # noqa: E402
+from vr_teleop_kit.ik.model import ROBOT_CONFIGS, build_model_with_tool0_site  # noqa: E402
 
 DEFAULT_URL = "ws://127.0.0.1:8443/ws"
 
@@ -131,11 +131,14 @@ def main() -> None:
                     help="only render ik_state from this teleop id (for running "
                          "several teleops against one relay side by side).")
     ap.add_argument("--urdf", default=None,
-                    help="path to the DK1 follower URDF (default: DK1_URDF env var).")
+                    help="path to the arm's URDF (default: that robot's URDF env var, "
+                         "e.g. DK1_URDF / YAM_URDF).")
+    ap.add_argument("--robot", choices=sorted(ROBOT_CONFIGS), default="dk1",
+                    help="which arm's IK geometry to build (default: dk1).")
     args = ap.parse_args()
     qpos_key = f"{args.arm}_qpos"
 
-    model, data = build_model_with_tool0_site(args.urdf)
+    model, data = build_model_with_tool0_site(args.urdf, ROBOT_CONFIGS[args.robot])
 
     # Start at home pose so the viewer has something to show before any
     # ik_state arrives.
