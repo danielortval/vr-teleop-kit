@@ -48,6 +48,8 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from ..profiling import StageProfiler, loop_lag_monitor
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -121,8 +123,12 @@ class CameraReader:
         while not self._stop.is_set():
             ok, frame = self._cap.read()
             if not ok:
+                PROFILER.count(f"cam_{self.spec.id}_read_fail")
                 time.sleep(0.01)
                 continue
+            # Capture rate per camera — compare against cam_*_tx to see
+            # whether a starving feed is the sensor or the encode/network side.
+            PROFILER.count(f"cam_{self.spec.id}_capture")
             if rotate_code is not None:
                 frame = cv2.rotate(frame, rotate_code)
             with self._lock:
@@ -150,6 +156,7 @@ class CameraTrack(VideoStreamTrack):
         self.reader = reader
         self.enabled = True
         self._last_sent: np.ndarray | None = None
+        self._last_recv_t: float | None = None  # profiling: aiortc pull pacing
         # Pre-build a black fallback so the encoder has *something* to chew
         # on if the camera hasn't produced a frame yet by the first recv().
         # 90/270 rotations swap the frame dimensions.
@@ -160,16 +167,29 @@ class CameraTrack(VideoStreamTrack):
 
     async def recv(self) -> av.VideoFrame:
         pts, time_base = await self.next_timestamp()
+        # Pull pacing: aiortc calls recv() at the negotiated fps when the
+        # event loop is healthy. A GROWING gap here (vs the fixed frame
+        # period) means the loop is falling behind — encode cost, a slow
+        # WS send, or CPU throttle — and is the direct cause of a decaying
+        # camera fps at the headset.
+        cam_id = self.reader.spec.id
+        now = time.perf_counter()
+        if self._last_recv_t is not None:
+            PROFILER.gauge(f"cam_{cam_id}_pull_gap_ms", (now - self._last_recv_t) * 1e3)
+        self._last_recv_t = now
         if self.enabled:
             frame = self.reader.latest()
             if frame is None:
+                PROFILER.count(f"cam_{cam_id}_tx_starved")
                 frame = self._last_sent if self._last_sent is not None else self._black
             else:
                 self._last_sent = frame
         else:
             frame = self._last_sent if self._last_sent is not None else self._black
+        PROFILER.count(f"cam_{cam_id}_tx")
         # cv2 returns BGR; PyAV's bgr24 format matches.
-        vf = av.VideoFrame.from_ndarray(frame, format="bgr24")
+        with PROFILER.stage("vf_convert"):
+            vf = av.VideoFrame.from_ndarray(frame, format="bgr24")
         vf.pts = pts
         vf.time_base = time_base
         return vf
@@ -217,6 +237,24 @@ def _build_camera_specs() -> list[CameraSpec]:
 CAMERA_SPECS: list[CameraSpec] = _build_camera_specs()
 CAMERA_READERS: dict[str, CameraReader] = {}
 
+# ── Profiling ────────────────────────────────────────────────────────────
+# Run-tagged JSONL profiler (see vr_teleop_kit/profiling.py). Enabled via
+# --profile-label / VRTK_PROFILE_LABEL. Every hop of this server is timed:
+# per-message broadcast fan-out (per-client send duration = WS backpressure),
+# camera capture/tx rates, event-loop lag (encode starvation), Pi thermals.
+PROFILER = StageProfiler(
+    "relay",
+    os.environ.get("VRTK_PROFILE_LABEL", ""),
+    out_dir=os.environ.get("VRTK_PROFILE_DIR", "profiles"),
+    meta={"cameras": [s.id for s in CAMERA_SPECS]},
+)
+
+# A single relay send slower than this is reported as a discrete event with
+# the peer that stalled it — `_broadcast` awaits ALL clients, so one slow
+# consumer (e.g. a Quest that can't drain 200 Hz ik_state) head-of-line
+# blocks every other stream through this hub.
+SLOW_SEND_MS = 50.0
+
 
 def _ensure_readers() -> None:
     """Lazy-open the cameras on first WebRTC request. Avoids holding v4l2
@@ -253,28 +291,64 @@ class ClientState:
     ws: WebSocket
     pc: RTCPeerConnection | None = None
     tracks: dict[str, CameraTrack] | None = None  # id -> track
+    peer: str = "?"
+    last_slow_report: float = 0.0  # rate-limits slow_send events per client
 
 
 _clients: dict[WebSocket, ClientState] = {}
 
 
-async def _broadcast(text: str, exclude: WebSocket | None = None) -> None:
+async def _send_timed(state: ClientState, text: str, mtype: str) -> float:
+    """send_text with the await duration measured. `await send` only takes
+    long when the client's TCP window is full — i.e. that client is not
+    draining. This is the relay-side backpressure probe."""
+    t0 = time.perf_counter()
+    await state.ws.send_text(text)
+    ms = (time.perf_counter() - t0) * 1e3
+    PROFILER.gauge("bc_send_ms", ms)
+    if ms > SLOW_SEND_MS:
+        PROFILER.count("slow_sends")
+        now = time.time()
+        if now - state.last_slow_report > 1.0:  # ≤1 event/s per client
+            state.last_slow_report = now
+            PROFILER.event("slow_send", peer=state.peer, mtype=mtype, ms=round(ms, 1))
+    return ms
+
+
+async def _broadcast(text: str, exclude: WebSocket | None = None, mtype: str = "?") -> None:
     if not _clients:
         return
-    targets = [ws for ws in list(_clients) if ws is not exclude]
+    targets = [st for ws, st in list(_clients.items()) if ws is not exclude]
     if not targets:
         return
+    # NOTE (profiling): this gather awaits EVERY client — the caller's
+    # receive loop is blocked until the slowest send completes. bc_<type>
+    # stage time therefore measures head-of-line blocking directly.
+    t0 = time.perf_counter()
     await asyncio.gather(
-        *[ws.send_text(text) for ws in targets],
+        *[_send_timed(st, text, mtype) for st in targets],
         return_exceptions=True,
     )
+    PROFILER.add_stage_ms(f"bc_{mtype}", (time.perf_counter() - t0) * 1e3)
+    PROFILER.count(f"bc_{mtype}_n")
+    PROFILER.count("bc_bytes", len(text))
+    PROFILER.gauge("clients", len(_clients))
 
 
 # ── FastAPI app ──────────────────────────────────────────────────────────
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Event-loop lag probe: EVERYTHING in this process (WS relaying, WebRTC
+    # encode, signaling) shares this one loop. Sustained lag here = the
+    # whole pipeline degrades at once — the exact both-camera-and-control
+    # collapse signature.
+    lag_task = (
+        asyncio.create_task(loop_lag_monitor(PROFILER)) if PROFILER.enabled else None
+    )
     yield
+    if lag_task is not None:
+        lag_task.cancel()
     for reader in CAMERA_READERS.values():
         reader.stop()
 
@@ -391,10 +465,11 @@ async def _close_pc(state: ClientState) -> None:
 @app.websocket("/ws")
 async def ws_handler(websocket: WebSocket) -> None:
     await websocket.accept()
-    state = ClientState(ws=websocket)
-    _clients[websocket] = state
     peer = f"{websocket.client.host}:{websocket.client.port}" if websocket.client else "?"
+    state = ClientState(ws=websocket, peer=peer)
+    _clients[websocket] = state
     logger.info("ws connect %s  (now %d clients)", peer, len(_clients))
+    PROFILER.event("ws_connect", peer=peer, clients=len(_clients))
 
     # Tell the client which cameras exist before any signaling starts. The
     # UI uses this to render the toggle row even if the operator hasn't
@@ -405,6 +480,7 @@ async def ws_handler(websocket: WebSocket) -> None:
     }))
 
     types_seen: dict[str, int] = {}
+    last_xr_rx: float | None = None  # profiling: xr_frame inter-arrival
 
     try:
         while True:
@@ -418,9 +494,24 @@ async def ws_handler(websocket: WebSocket) -> None:
             if t not in types_seen:
                 logger.info("first %r msg from %s | keys=%s", t, peer, sorted(msg.keys()))
             types_seen[t] = types_seen.get(t, 0) + 1
+            PROFILER.count(f"rx_{t}")
+            if t == "xr_frame":
+                # Inter-arrival of controller frames AT the relay. If this
+                # grows while the Quest-side send rate (perf_client
+                # sent_frames) stays flat, frames are queueing in transit —
+                # transport or relay-loop backpressure, not the headset.
+                now = time.perf_counter()
+                if last_xr_rx is not None:
+                    PROFILER.gauge("xr_rx_gap_ms", (now - last_xr_rx) * 1e3)
+                last_xr_rx = now
 
-            if t in RELAY_TYPES:
-                await _broadcast(raw, exclude=websocket)
+            if t == "perf_client":
+                # Quest-side profiling report (?profile=<label> on the web
+                # page). The browser has no filesystem — persist it into
+                # the relay's profile JSONL so all hops share one timeline.
+                PROFILER.record({"peer": peer, **msg})
+            elif t in RELAY_TYPES:
+                await _broadcast(raw, exclude=websocket, mtype=t)
             elif t == "webrtc_request":
                 await _handle_webrtc_request(state, msg)
             elif t == "webrtc_answer":
@@ -449,6 +540,7 @@ async def ws_handler(websocket: WebSocket) -> None:
 
     except WebSocketDisconnect as e:
         logger.info("ws disconnect %s code=%s totals=%s", peer, e.code, types_seen)
+        PROFILER.event("ws_disconnect", peer=peer, code=e.code)
     finally:
         await _close_pc(state)
         _clients.pop(websocket, None)
@@ -464,7 +556,24 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8443)
     ap.add_argument("--ssl-keyfile",  default=None, help="Path to TLS private key (PEM).")
     ap.add_argument("--ssl-certfile", default=None, help="Path to TLS cert chain (PEM).")
+    ap.add_argument("--profile-label", default=os.environ.get("VRTK_PROFILE_LABEL", ""),
+                    help="Tag this run and write per-second stage/backpressure "
+                         "JSONL to --profile-dir. Use the SAME label on the "
+                         "teleop config and the web page (?profile=...) so all "
+                         "hops line up. Empty = profiling off.")
+    ap.add_argument("--profile-dir", default=os.environ.get("VRTK_PROFILE_DIR", "profiles"),
+                    help="Directory for profile JSONL files (default: profiles/).")
     args = ap.parse_args()
+
+    if args.profile_label:
+        global PROFILER
+        PROFILER = StageProfiler(
+            "relay", args.profile_label, out_dir=args.profile_dir,
+            meta={"cameras": [s.id for s in CAMERA_SPECS],
+                  "host_arg": args.host, "port": args.port,
+                  "tls": bool(args.ssl_certfile)},
+        )
+        logger.info("profiling enabled: label=%r -> %s", args.profile_label, PROFILER.path)
 
     import uvicorn
     uvicorn.run(

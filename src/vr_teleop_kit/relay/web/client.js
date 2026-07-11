@@ -47,6 +47,43 @@
     + `p95=${st.p95.toFixed(1)} min=${st.min.toFixed(1)} max=${st.max.toFixed(1)} ms `
     + `(one-way≈${(st.p50 / 2).toFixed(1)})`;
 
+  // ---- Per-frame stage profiling (opt-in: ?profile=<label>) ----
+  // Headset-side half of the run-tagged profiler (see PROFILING.md). Every
+  // XR frame is timed by stage; ws.bufferedAmount (browser-side WS TX
+  // backpressure), ik_state inter-arrival (relay→Quest downlink health),
+  // WebRTC inbound stats (camera fps / decode / jitter), JS heap and RTT
+  // are aggregated and shipped once per second as a `perf_client` message.
+  // The browser has no filesystem — the relay writes these into its own
+  // profile JSONL, so all three hops share one timeline under one label.
+  const PROF_LABEL = new URL(location.href).searchParams.get("profile");
+  const PROF_ON = !!PROF_LABEL;
+  const _pAgg = () => ({ n: 0, sum: 0, max: -Infinity, min: Infinity });
+  const _pPush = (a, v) => {
+    a.n++; a.sum += v;
+    if (v > a.max) a.max = v;
+    if (v < a.min) a.min = v;
+  };
+  const _pSum = (a) => a.n
+    ? { n: a.n, mean: +(a.sum / a.n).toFixed(3), max: +a.max.toFixed(3), min: +a.min.toFixed(3) }
+    : { n: 0 };
+  const prof = {
+    seq: 0, t0: performance.now(),
+    lastFrameT: 0, lastIkT: 0,
+    frameDt: _pAgg(),      // XR rAF inter-frame dt → headset render fps
+    stages: {},            // named per-frame stage timings (ms)
+    buffered: _pAgg(),     // ws.bufferedAmount sampled after each xr_frame send
+    ikGap: _pAgg(),        // ik_state inter-arrival (ms)
+    rtt: _pAgg(),          // ping RTT (ms)
+    recvByType: {},        // WS inbound message counts
+    sentFrames: 0,         // xr_frame messages sent this interval
+  };
+  const profStage = (name, ms) => {
+    if (!PROF_ON) return;
+    let a = prof.stages[name];
+    if (!a) a = prof.stages[name] = _pAgg();
+    _pPush(a, ms);
+  };
+
   const debugLink = $("debug-link"), debugClose = $("debug-close");
   const recalibLink = $("recalib-link"), recalibClose = $("recalib-close");
   const recalibModal = $("recalib-modal");
@@ -318,6 +355,20 @@
         const rtt = performance.now() - t;
         rttEl.textContent = rtt.toFixed(1);
         _latPush(rtt);            // feed the latency-mode aggregator (no-op when off)
+        if (PROF_ON) _pPush(prof.rtt, rtt);
+      }
+      if (PROF_ON) {
+        const ty = data.type || (data.echo ? "echo" : "?");
+        prof.recvByType[ty] = (prof.recvByType[ty] || 0) + 1;
+        if (data.type === "ik_state") {
+          // Downlink health: the teleop publishes ik_state at its tick
+          // rate. A growing inter-arrival gap here (while the teleop's
+          // pub_tx rate stays flat) means messages are queueing at the
+          // relay or in this browser's main-thread event queue.
+          const now = performance.now();
+          if (prof.lastIkT) _pPush(prof.ikGap, now - prof.lastIkT);
+          prof.lastIkT = now;
+        }
       }
       if (data.type === "ik_state") {
         const eng = !!data.engaged;
@@ -383,6 +434,11 @@
       append(_latFmt(st));
       wsSend({ type: "latency_report", host: location.host, ...st });
     }, 2000);
+  } else if (PROF_ON) {
+    // Profiling: sample RTT at 2 Hz *including during the VR session* so the
+    // transport hop (USB / Wi-Fi / tunnel = the "cloud" leg) is measured
+    // under real teleop load. Cheap enough to not perturb the run.
+    setInterval(() => wsSend({ type: "ping", t_client: performance.now() }), 500);
   } else {
     setInterval(() => { if (!xrSession) wsSend({ type: "ping", t_client: performance.now() }); }, 1000);
   }
@@ -562,8 +618,104 @@
       list: () => camList,
       slot: (id) => slots[id],
       isEnabled: enabledFor,
+      // Profiling: raw RTCStatsReport for the perf_client reporter
+      // (inbound-rtp fps / decode time / jitter buffer per camera).
+      stats: () => (pc ? pc.getStats() : Promise.resolve(null)),
     };
   })();
+
+  // ---- Profiling reporter (1 Hz perf_client messages) ----
+  // Placed after the cameras module so it can read WebRTC inbound stats.
+  if (PROF_ON) {
+    append(`profiling: label "${PROF_LABEL}" — 1 Hz perf_client reports to relay`);
+    let profMetaSent = false;
+    setInterval(async () => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (!profMetaSent) {
+        // Metadata header for this device, persisted by the relay as the
+        // first client record of the run.
+        wsSend({
+          type: "perf_client", kind: "meta", profile: PROF_LABEL,
+          ua: navigator.userAgent, host: location.host,
+          started_at_ms: Date.now(),
+          heap_limit_mb: performance.memory
+            ? +(performance.memory.jsHeapSizeLimit / 1e6).toFixed(0) : null,
+        });
+        profMetaSent = true;
+      }
+      // WebRTC inbound video stats — per-camera delivery/decode health.
+      // framesPerSecond falling with bytesReceived falling → upstream
+      // (encode/network); fps falling with jitter_buf_ms growing → this
+      // device can't decode/present fast enough.
+      let rtc = null;
+      try {
+        const raw = await cameras.stats();
+        if (raw) {
+          rtc = [];
+          raw.forEach((s) => {
+            if (s.type === "inbound-rtp" && (s.kind === "video" || s.mediaType === "video")) {
+              rtc.push({
+                id: s.trackIdentifier || s.mid || s.id,
+                fps: s.framesPerSecond != null ? s.framesPerSecond : null,
+                decoded: s.framesDecoded, dropped: s.framesDropped,
+                bytes: s.bytesReceived, lost: s.packetsLost,
+                jitter_buf_ms: s.jitterBufferEmittedCount
+                  ? +(1000 * s.jitterBufferDelay / s.jitterBufferEmittedCount).toFixed(1)
+                  : null,
+                decode_ms: s.framesDecoded
+                  ? +(1000 * s.totalDecodeTime / s.framesDecoded).toFixed(2)
+                  : null,
+              });
+            }
+          });
+        }
+      } catch (_) {}
+      const mem = performance.memory
+        ? { used_mb: +(performance.memory.usedJSHeapSize / 1e6).toFixed(1),
+            total_mb: +(performance.memory.totalJSHeapSize / 1e6).toFixed(1) }
+        : null;
+      const frameDt = _pSum(prof.frameDt);
+      const report = {
+        type: "perf_client", profile: PROF_LABEL, seq: prof.seq++,
+        t_client: performance.now(),
+        uptime_s: +((performance.now() - prof.t0) / 1000).toFixed(1),
+        in_vr: !!xrSession,
+        xr: {
+          fps: frameDt.n ? +(1000 / frameDt.mean).toFixed(1) : null,
+          frame_dt_ms: frameDt,
+          stages: Object.fromEntries(
+            Object.entries(prof.stages).map(([k, a]) => [k, _pSum(a)])
+          ),
+          sent_frames: prof.sentFrames,
+        },
+        ws: {
+          buffered_bytes: _pSum(prof.buffered),
+          recv_by_type: prof.recvByType,
+          ik_gap_ms: _pSum(prof.ikGap),
+          rtt_ms: _pSum(prof.rtt),
+        },
+        mem,
+        webrtc: rtc,
+      };
+      wsSend(report);
+      // Surface a compact line on the debug rail every ~10 s so the
+      // operator can watch the degradation live without a laptop.
+      if (prof.seq % 10 === 1) {
+        const buf = _pSum(prof.buffered);
+        const ik = _pSum(prof.ikGap);
+        append(
+          `[prof ${PROF_LABEL}] xr=${report.xr.fps != null ? report.xr.fps : "–"}fps ` +
+          `ikGapMax=${ik.n ? ik.max.toFixed(0) : "–"}ms ` +
+          `wsBufMax=${buf.n ? buf.max.toFixed(0) : "–"}B ` +
+          `heap=${mem ? mem.used_mb : "–"}MB`
+        );
+      }
+      // Reset interval aggregates.
+      prof.frameDt = _pAgg(); prof.stages = {}; prof.buffered = _pAgg();
+      prof.ikGap = _pAgg(); prof.rtt = _pAgg();
+      prof.recvByType = {}; prof.sentFrames = 0;
+    }, 1000);
+  }
 
   // ---- Live-tunable settings (sliders → config_update WS message) ----
   // Sources of truth, in priority order:
@@ -1352,6 +1504,16 @@
     if (!xrSession) return;
     xrSession.requestAnimationFrame(onXRFrame);
 
+    // Profiling: rAF inter-frame dt = the headset's real render rate. The
+    // Quest compositor throttles rAF when the main thread is busy (200 Hz
+    // ik_state JSON.parse, texture uploads), so a falling fps here with
+    // flat cam/webrtc stats means THIS thread is the bottleneck.
+    const _pT0 = PROF_ON ? performance.now() : 0;
+    if (PROF_ON) {
+      if (prof.lastFrameT) _pPush(prof.frameDt, _pT0 - prof.lastFrameT);
+      prof.lastFrameT = _pT0;
+    }
+
     // Clear the framebuffer so the headset doesn't show flicker / undefined
     // image. In AR (passthrough) mode the alpha must be 0 so the camera feed
     // shows through; in VR mode use opaque dark grey.
@@ -1399,14 +1561,19 @@
     }
 
     // Camera quad pass — world-locked T-layout video quads (anchored on the
-    // first frame; see _renderCameraQuads).
+    // first frame; see _renderCameraQuads). Timed separately: the per-eye
+    // gl.texImage2D uploads in here are the prime suspect for main-thread
+    // render cost growing with camera count/resolution.
     {
+      const _pC0 = PROF_ON ? performance.now() : 0;
       const vpose = frame.getViewerPose(xrRefSpace);
       if (vpose) _renderCameraQuads(vpose, layer);
+      if (PROF_ON) profStage("cam_render_ms", performance.now() - _pC0);
     }
 
     if (calibMode || calibrating) calibFrameCount++;
 
+    const _pP0 = PROF_ON ? performance.now() : 0;
     const controllers = {};
     for (const src of xrSession.inputSources) {
       if (calibMode || calibrating) calibHandednessSeen.add(src.handedness || "(unset)");
@@ -1508,6 +1675,17 @@
 
     if (Object.keys(controllers).length > 0) {
       wsSend({ type: "xr_frame", t_client: performance.now(), controllers, viewer });
+      if (PROF_ON) prof.sentFrames++;
+    }
+    if (PROF_ON) {
+      // pose read + serialize + send cost, then the WS TX backlog.
+      // ws.bufferedAmount > 0 right after a send means the socket is not
+      // draining between frames — bytes are queueing in THIS browser
+      // (uplink backpressure); sustained growth precedes pose staleness
+      // at the teleop by exactly the buffered amount / bandwidth.
+      profStage("pose_send_ms", performance.now() - _pP0);
+      profStage("frame_total_ms", performance.now() - _pT0);
+      _pPush(prof.buffered, ws.bufferedAmount);
     }
   }
 })();

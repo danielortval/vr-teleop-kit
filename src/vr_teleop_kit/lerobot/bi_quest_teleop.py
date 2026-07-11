@@ -55,6 +55,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -80,6 +81,7 @@ except ImportError as e:  # pragma: no cover
 from ..core.pose_mapping import ClutchPoseMapper
 from ..ik.model import DEFAULT_Q_REST, ROBOT_CONFIGS
 from ..ik.decoupled_ik import DecoupledIKSolver
+from ..profiling import StageProfiler
 
 logger = logging.getLogger(__name__)
 
@@ -258,6 +260,15 @@ class BiQuestTeleoperatorConfig(TeleoperatorConfig):
     # still engaged, the engage frame is re-anchored at the rest pose so
     # the operator's hand motion resumes with zero delta — no jump.
     rest_ramp_duration_s: float = 2.0
+    # ── Profiling (see vr_teleop_kit/profiling.py) ──
+    # Non-empty label enables per-second JSONL instrumentation of this
+    # process: per-stage IK timings (fk / mapper / solve), xr_frame age at
+    # each tick, WS receive rate, and the ik_state publish backlog (the
+    # teleop-side backpressure signal). Use the SAME label on the relay
+    # (--profile-label) and the web page (?profile=...) so all hops share
+    # a timeline. Falls back to the VRTK_PROFILE_LABEL env var; empty = off.
+    profile_label: str = ""
+    profile_dir: str = "profiles"
 
 
 class BiQuestTeleoperator(Teleoperator):
@@ -390,6 +401,30 @@ class BiQuestTeleoperator(Teleoperator):
         # rad/s.
         self._last_get_action_t: float | None = None
         self._loop_hz: float | None = None
+
+        # ── Profiling ──
+        # No-op when the label is empty; every call below early-returns.
+        self._prof = StageProfiler(
+            "teleop",
+            config.profile_label or os.environ.get("VRTK_PROFILE_LABEL", ""),
+            out_dir=config.profile_dir,
+            meta={
+                "teleop_id": str(config.id) if config.id is not None else None,
+                "robot": config.robot,
+                "ws_url": config.ws_url,
+                "rot_reach_limit": config.rot_reach_limit,
+                "pos_reach_limit": config.pos_reach_limit,
+            },
+        )
+        # ik_state publish backlog: sends scheduled onto the WS loop but not
+        # yet completed. GROWTH here = the WS can't drain as fast as
+        # get_action publishes (relay/transport backpressure) — coroutines,
+        # and their payloads, pile up on the same loop that receives
+        # xr_frames, which is exactly the accumulating-latency failure mode.
+        self._pub_pending = 0
+        self._pub_lock = threading.Lock()
+        # xr_frame receive pacing, measured in the WS reader thread.
+        self._last_xr_rx_perf: float | None = None
 
     # ---------- Teleoperator interface ----------
 
@@ -674,6 +709,16 @@ class BiQuestTeleoperator(Teleoperator):
                 arm["needs_reanchor"] = False
 
     def get_action(self) -> dict[str, float]:
+        t_prof = time.perf_counter()
+        try:
+            return self._get_action_impl()
+        finally:
+            # Whole-tick cost, early returns included. If this stays flat
+            # while the caller's loop rate collapses, the slowdown is NOT
+            # in this process — look at the transport / relay instead.
+            self._prof.add_stage_ms("get_action", (time.perf_counter() - t_prof) * 1e3)
+
+    def _get_action_impl(self) -> dict[str, float]:
         # Track actual call rate (EMA over inter-call deltas). The web UI
         # reads this from ik_state so the joint-Δq-cap readout shows the
         # *real* rad/s, not a hardcoded assumption — the example loop
@@ -700,6 +745,13 @@ class BiQuestTeleoperator(Teleoperator):
             return self._build_action()
 
         gap_s = time.time() - last_frame_time
+        # Age of the freshest controller pose at the moment we consume it.
+        # The direct "arms feel delayed / erratic" metric: growth toward
+        # (and past) XR_FRAME_STALE_TIMEOUT_S means poses are queueing
+        # upstream (Quest → relay → our WS thread), not being solved late.
+        self._prof.gauge("xr_gap_ms", gap_s * 1e3)
+        if self._loop_hz:
+            self._prof.gauge("loop_hz", self._loop_hz)
         viewer_orient = (xr.get("viewer") or {}).get("orientation")
         yaw_now = _yaw_from_quat_xyzw(viewer_orient) if viewer_orient is not None else None
 
@@ -761,9 +813,14 @@ class BiQuestTeleoperator(Teleoperator):
         # re-anchor when fresh data resumes, so the engage-delta starts
         # at zero again and there is no catch-up motion.
         if gap_s > XR_FRAME_STALE_TIMEOUT_S:
+            # Stale ticks per second — how often control is actually being
+            # paused by upstream pose starvation. This is what the operator
+            # perceives as the arm "freezing then jumping" / erratic.
+            self._prof.count("stale_ticks")
             if arm["engaged"] and not arm["needs_reanchor"]:
                 arm["needs_reanchor"] = True
                 logger.warning("%s xr_frame stale (%.2fs gap) — pausing", hand, gap_s)
+                self._prof.event("stale_gate", hand=hand, gap_ms=round(gap_s * 1e3, 1))
             arm["haptic"] *= 0.6  # decay so vibration doesn't linger
             return
 
@@ -897,11 +954,26 @@ class BiQuestTeleoperator(Teleoperator):
         # If engaged, drive arm IK toward the controller-relative target.
         # The current EE pose enables the mapper's reach limits (FK at the
         # last commanded qpos; solve() re-runs FK at the seed anyway).
+        # Stage timings below discriminate "the IK got slower" (fk / solve
+        # mean drifting up — seed/posture degradation would show here) from
+        # "the IK is fine, poses arrive late" (flat stages, rising xr_gap_ms).
+        tp0 = time.perf_counter()
         ee_pos_now, ee_quat_now = arm["solver"].fk(arm["qpos"][:ARM_DOFS])
+        tp1 = time.perf_counter()
         out = arm["mapper"].target(pos, quat_wxyz, ee_pos_now, ee_quat_now)
+        tp2 = time.perf_counter()
+        self._prof.add_stage_ms("ik_fk", (tp1 - tp0) * 1e3)
+        self._prof.add_stage_ms("ik_mapper", (tp2 - tp1) * 1e3)
         if out is not None:
             tgt_pos, tgt_quat = out
+            ts0 = time.perf_counter()
             arm["qpos"][:ARM_DOFS] = arm["solver"].solve(tgt_pos, tgt_quat, arm["qpos"][:ARM_DOFS])
+            self._prof.add_stage_ms("ik_solve", (time.perf_counter() - ts0) * 1e3)
+            # Residual position error also proxies IK health over time.
+            self._prof.gauge(
+                f"ik_pos_err_mm_{hand}",
+                float(getattr(arm["solver"], "last_pos_err_norm", 0.0)) * 1e3,
+            )
 
             # Haptic feedback: take the max of four signals, all 0..1.
             #  (a) limit_pressure (rad): joints clipped into their stops
@@ -973,17 +1045,34 @@ class BiQuestTeleoperator(Teleoperator):
         }
         text = json.dumps(payload)
 
+        # Backlog accounting: scheduled-but-not-finished ik_state sends.
+        # Sustained growth = the WS TX can't keep up with the publish rate
+        # (typically the relay head-of-line blocked on a slow subscriber) —
+        # each pending coroutine holds its payload, so this is also the
+        # teleop-side memory-growth signature.
+        with self._pub_lock:
+            self._pub_pending += 1
+            pending = self._pub_pending
+        self._prof.gauge("pub_pending", pending)
+        self._prof.count("pub_tx")
+
         async def _send():
             try:
                 if self._ws is not None:
+                    t0 = time.perf_counter()
                     await self._ws.send(text)
+                    self._prof.add_stage_ms("ws_send", (time.perf_counter() - t0) * 1e3)
             except Exception:
                 pass
+            finally:
+                with self._pub_lock:
+                    self._pub_pending -= 1
 
         try:
             asyncio.run_coroutine_threadsafe(_send(), self._ws_loop)
         except Exception:
-            pass
+            with self._pub_lock:
+                self._pub_pending -= 1
 
     # ---------- Live config (from the web UI) ----------
 
@@ -1252,6 +1341,19 @@ class BiQuestTeleoperator(Teleoperator):
                             continue
                         mtype = msg.get("type")
                         if mtype == "xr_frame":
+                            # xr_frame receive pacing at the LAST hop. The
+                            # Quest sends at its XR frame rate; a growing
+                            # gap or falling rx count here, while the Quest
+                            # reports a flat send rate, localises the
+                            # accumulation to the transport/relay between.
+                            now_perf = time.perf_counter()
+                            if self._last_xr_rx_perf is not None:
+                                self._prof.gauge(
+                                    "xr_rx_gap_ms", (now_perf - self._last_xr_rx_perf) * 1e3
+                                )
+                            self._last_xr_rx_perf = now_perf
+                            self._prof.count("xr_rx")
+                            self._prof.count("xr_rx_bytes", len(raw))
                             # Extract per-hand grip + B/Y state here so the
                             # DAgger listener has live values even while the
                             # IK pipeline (which lives in get_action) isn't

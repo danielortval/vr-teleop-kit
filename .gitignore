@@ -2,6 +2,9 @@
 certs/
 *.pem
 
+# Per-run profiling output (see PROFILING.md) — data, not source.
+profiles/
+
 __pycache__/
 *.py[cod]
 .venv/
