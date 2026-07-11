@@ -6,8 +6,14 @@ throttling) by emitting one aggregated JSONL record per interval, per
 component, all tagged with the same run label so the three hops (Quest
 browser → relay → teleop process) can be lined up on a common timeline.
 
-Output: newline-delimited JSON in `{out_dir}/{ts}_{label}_{component}.jsonl`.
-The FIRST line of every file is a metadata header (`"type": "meta"`) with
+Output: newline-delimited JSON in `{out_dir}/{ts}_{label}_{component}.jsonl`
+PLUS spreadsheet-ready CSVs maintained automatically alongside it —
+`{...}.csv` (one row per second of this process) and, on the relay,
+`{...}_headset.csv` (one row per Quest report). No post-processing step:
+the CSVs are rewritten every second and finalized at exit, so they are
+ready to open the moment the run stops.
+
+The FIRST line of the JSONL is a metadata header (`"type": "meta"`) with
 the profile label, host, platform, git rev and any component-specific
 context — every run is self-describing. Subsequent lines:
 
@@ -36,6 +42,8 @@ whatever metric moved is where the accumulation lives.
 
 from __future__ import annotations
 
+import atexit
+import csv
 import gc
 import json
 import os
@@ -108,8 +116,53 @@ class _Agg:
         }
 
 
+def _flatten(obj, out: dict, prefix: str = "") -> dict:
+    """Flatten nested dicts/lists into dotted CSV column names."""
+    for k, v in obj.items():
+        key = f"{prefix}{k}"
+        if isinstance(v, dict):
+            _flatten(v, out, key + ".")
+        elif isinstance(v, list):
+            if v and all(isinstance(i, dict) for i in v):
+                for i, item in enumerate(v):
+                    _flatten(item, out, f"{key}.{i}.")
+            else:
+                out[key] = json.dumps(v)
+        else:
+            out[key] = v
+    return out
+
+
+def _write_csv(path: Path, rows: list[dict]) -> None:
+    """Rewrite `path` from `rows` (union of columns, first-seen order).
+    Rewritten on every flush so the CSV is complete even after a crash."""
+    if not rows:
+        return
+    cols: list[str] = []
+    seen: set[str] = set()
+    for r in rows:
+        for k in r:
+            if k not in seen:
+                seen.add(k)
+                cols.append(k)
+    try:
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(rows)
+    except Exception:
+        pass  # never let reporting take down the pipeline
+
+
 class StageProfiler:
-    """JSONL interval profiler. Enabled iff `label` is non-empty.
+    """JSONL + CSV interval profiler. Enabled iff `label` is non-empty.
+
+    Alongside the JSONL, two ready-to-open CSVs are maintained
+    automatically (no post-processing step): `<name>.csv` with one row
+    per second of this process's metrics, and — on the relay —
+    `<name>_headset.csv` with one row per Quest perf_client report.
+    Both are rewritten on every flush, so they're valid even if the
+    process is killed, and finalized at exit via atexit.
 
     Thread-safe: stage/gauge/count may be called from any thread (LeRobot
     tick thread, WS reader thread, camera capture threads, asyncio loop).
@@ -133,8 +186,14 @@ class StageProfiler:
         out.mkdir(parents=True, exist_ok=True)
         ts = time.strftime("%Y%m%d-%H%M%S")
         self.path = out / f"{ts}_{label}_{component}.jsonl"
+        self.csv_path = out / f"{ts}_{label}_{component}.csv"
+        self.headset_csv_path = out / f"{ts}_{label}_{component}_headset.csv"
         self._f = open(self.path, "a", buffering=1, encoding="utf-8")
         self._lock = threading.Lock()
+        self._csv_lock = threading.Lock()
+        self._csv_rows: list[dict] = []      # flattened interval records
+        self._headset_rows: list[dict] = []  # flattened perf_client records
+        self._closed = False
         self._t0 = time.time()
         self._stages: dict[str, _Agg] = {}
         self._gauges: dict[str, _Agg] = {}
@@ -161,6 +220,9 @@ class StageProfiler:
             target=self._flush_loop, name=f"prof-{component}", daemon=True
         )
         self._thread.start()
+        # Finalize files on ANY exit (Ctrl+C included) — the operator
+        # should find the CSVs ready to open, no post-processing command.
+        atexit.register(self.close)
 
     # ---------- recording API (all no-ops when disabled) ----------
 
@@ -213,19 +275,28 @@ class StageProfiler:
     def record(self, data: dict) -> None:
         """Persist an externally-produced report verbatim (e.g. the Quest
         browser's perf_client messages, which have no filesystem of their
-        own — the relay writes them into its profile file)."""
+        own — the relay writes them into its profile file). Also flattened
+        into `<name>_headset.csv`, one row per report."""
         if not self.enabled:
             return
+        uptime = round(time.time() - self._t0, 3)
         self._write({"type": "client", "t": time.time(),
-                     "uptime_s": round(time.time() - self._t0, 3),
-                     "data": data})
+                     "uptime_s": uptime, "data": data})
+        row = _flatten(data, {"relay_uptime_s": uptime})
+        with self._csv_lock:
+            self._headset_rows.append(row)
+            _write_csv(self.headset_csv_path, self._headset_rows)
 
     def close(self) -> None:
-        if not self.enabled:
+        if not self.enabled or self._closed:
             return
+        self._closed = True
         self._stop.set()
         self._thread.join(timeout=2.0)
         self._flush()
+        with self._csv_lock:
+            _write_csv(self.csv_path, self._csv_rows)
+            _write_csv(self.headset_csv_path, self._headset_rows)
         try:
             self._f.close()
         except Exception:
@@ -266,6 +337,12 @@ class StageProfiler:
             "system": self._system_stats(),
         }
         self._write(rec)
+        # Mirror into the CSV (rewritten whole each second — a few hundred
+        # rows even on long runs, so this is cheap and crash-proof).
+        row = _flatten({k: v for k, v in rec.items() if k != "type"}, {})
+        with self._csv_lock:
+            self._csv_rows.append(row)
+            _write_csv(self.csv_path, self._csv_rows)
 
     def _system_stats(self) -> dict:
         s: dict = {}
