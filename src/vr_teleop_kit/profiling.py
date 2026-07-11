@@ -63,6 +63,20 @@ except Exception:  # pragma: no cover
     psutil = None
     _PROC = None
 
+# Where profile files go when no explicit directory is configured. An
+# absolute, predictable location (not CWD-relative) so runs started from
+# systemd / different shells always land in the same place:
+#   Linux/Pi:  /home/<user>/vr-teleop-profiles
+#   Windows:   C:\Users\<user>\vr-teleop-profiles
+DEFAULT_PROFILE_DIR = os.environ.get("VRTK_PROFILE_DIR") or str(
+    Path.home() / "vr-teleop-profiles"
+)
+
+# On this (test) branch profiling defaults ON with this label so every
+# teleop session produces CSVs with zero setup. Opt out with
+# VRTK_PROFILE_LABEL="" (relay/teleop) or ?profile=off (web page).
+AUTO_LABEL = "auto"
+
 
 def _git_rev() -> str | None:
     try:
@@ -133,25 +147,54 @@ def _flatten(obj, out: dict, prefix: str = "") -> dict:
     return out
 
 
-def _write_csv(path: Path, rows: list[dict]) -> None:
-    """Rewrite `path` from `rows` (union of columns, first-seen order).
-    Rewritten on every flush so the CSV is complete even after a crash."""
-    if not rows:
-        return
-    cols: list[str] = []
-    seen: set[str] = set()
-    for r in rows:
-        for k in r:
-            if k not in seen:
-                seen.add(k)
-                cols.append(k)
-    try:
-        with open(path, "w", newline="", encoding="utf-8") as f:
-            w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
-            w.writeheader()
-            w.writerows(rows)
-    except Exception:
-        pass  # never let reporting take down the pipeline
+# Rows kept in memory for column-set rewrites. New columns only appear in
+# the first minutes of a run (first engage, first camera frame, …); past
+# this cap we stop buffering and late-arriving columns are simply omitted
+# from the CSV (they remain in the JSONL). Bounds memory and keeps the
+# steady-state disk cost at one appended line per second — safe for a
+# relay that runs on the Pi for days.
+_CSV_MAX_REWRITE_ROWS = 7200  # 2 h at 1 Hz
+
+
+class _CsvSink:
+    """One CSV file, kept openable-in-Excel at all times: rows are appended
+    line-by-line; the file is fully rewritten only when a new column
+    appears (early in a run). Never raises into the caller."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.cols: list[str] = []
+        self._colset: set[str] = set()
+        self._rows: list[dict] | None = []  # None once past the rewrite cap
+
+    def add(self, row: dict) -> None:
+        try:
+            new_keys = [k for k in row if k not in self._colset]
+            if self._rows is not None:
+                self._rows.append(row)
+                if len(self._rows) >= _CSV_MAX_REWRITE_ROWS:
+                    self._rows = None  # stop buffering; append-only from here
+            if new_keys and self._rows is not None:
+                self.cols.extend(new_keys)
+                self._colset.update(new_keys)
+                with open(self.path, "w", newline="", encoding="utf-8") as f:
+                    w = csv.DictWriter(f, fieldnames=self.cols, extrasaction="ignore")
+                    w.writeheader()
+                    w.writerows(self._rows)
+            else:
+                if not self.cols:  # first row ever, nothing buffered
+                    self.cols = list(row)
+                    self._colset = set(row)
+                    with open(self.path, "w", newline="", encoding="utf-8") as f:
+                        w = csv.DictWriter(f, fieldnames=self.cols)
+                        w.writeheader()
+                        w.writerow(row)
+                    return
+                with open(self.path, "a", newline="", encoding="utf-8") as f:
+                    w = csv.DictWriter(f, fieldnames=self.cols, extrasaction="ignore")
+                    w.writerow(row)
+        except Exception:
+            pass  # never let reporting take down the pipeline
 
 
 class StageProfiler:
@@ -173,7 +216,7 @@ class StageProfiler:
         self,
         component: str,
         label: str = "",
-        out_dir: str | Path = "profiles",
+        out_dir: str | Path | None = None,
         meta: dict | None = None,
         interval_s: float = 1.0,
     ) -> None:
@@ -182,7 +225,7 @@ class StageProfiler:
         self.component = component
         if not self.enabled:
             return
-        out = Path(out_dir)
+        out = Path(out_dir or DEFAULT_PROFILE_DIR)
         out.mkdir(parents=True, exist_ok=True)
         ts = time.strftime("%Y%m%d-%H%M%S")
         self.path = out / f"{ts}_{label}_{component}.jsonl"
@@ -191,8 +234,8 @@ class StageProfiler:
         self._f = open(self.path, "a", buffering=1, encoding="utf-8")
         self._lock = threading.Lock()
         self._csv_lock = threading.Lock()
-        self._csv_rows: list[dict] = []      # flattened interval records
-        self._headset_rows: list[dict] = []  # flattened perf_client records
+        self._csv = _CsvSink(self.csv_path)              # interval records
+        self._headset_csv = _CsvSink(self.headset_csv_path)  # perf_client
         self._closed = False
         self._t0 = time.time()
         self._stages: dict[str, _Agg] = {}
@@ -284,8 +327,7 @@ class StageProfiler:
                      "uptime_s": uptime, "data": data})
         row = _flatten(data, {"relay_uptime_s": uptime})
         with self._csv_lock:
-            self._headset_rows.append(row)
-            _write_csv(self.headset_csv_path, self._headset_rows)
+            self._headset_csv.add(row)
 
     def close(self) -> None:
         if not self.enabled or self._closed:
@@ -293,10 +335,7 @@ class StageProfiler:
         self._closed = True
         self._stop.set()
         self._thread.join(timeout=2.0)
-        self._flush()
-        with self._csv_lock:
-            _write_csv(self.csv_path, self._csv_rows)
-            _write_csv(self.headset_csv_path, self._headset_rows)
+        self._flush()  # writes the final partial interval (JSONL + CSV row)
         try:
             self._f.close()
         except Exception:
@@ -337,12 +376,11 @@ class StageProfiler:
             "system": self._system_stats(),
         }
         self._write(rec)
-        # Mirror into the CSV (rewritten whole each second — a few hundred
-        # rows even on long runs, so this is cheap and crash-proof).
+        # Mirror into the CSV, one appended row per second (see _CsvSink —
+        # the file on disk is always complete, crash or no crash).
         row = _flatten({k: v for k, v in rec.items() if k != "type"}, {})
         with self._csv_lock:
-            self._csv_rows.append(row)
-            _write_csv(self.csv_path, self._csv_rows)
+            self._csv.add(row)
 
     def _system_stats(self) -> dict:
         s: dict = {}

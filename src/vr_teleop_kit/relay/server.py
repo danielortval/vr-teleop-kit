@@ -48,7 +48,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from ..profiling import StageProfiler, loop_lag_monitor
+from ..profiling import AUTO_LABEL, StageProfiler, loop_lag_monitor
 
 logging.basicConfig(
     level=logging.INFO,
@@ -238,14 +238,16 @@ CAMERA_SPECS: list[CameraSpec] = _build_camera_specs()
 CAMERA_READERS: dict[str, CameraReader] = {}
 
 # ── Profiling ────────────────────────────────────────────────────────────
-# Run-tagged JSONL profiler (see vr_teleop_kit/profiling.py). Enabled via
-# --profile-label / VRTK_PROFILE_LABEL. Every hop of this server is timed:
-# per-message broadcast fan-out (per-client send duration = WS backpressure),
-# camera capture/tx rates, event-loop lag (encode starvation), Pi thermals.
+# Run-tagged JSONL+CSV profiler (see vr_teleop_kit/profiling.py). On this
+# (test) branch it is ON BY DEFAULT (label "auto") so every teleop session
+# produces CSVs in ~/vr-teleop-profiles with zero setup; disable with
+# VRTK_PROFILE_LABEL="" or override the label via --profile-label. Every
+# hop of this server is timed: per-message broadcast fan-out (per-client
+# send duration = WS backpressure), camera capture/tx rates, event-loop
+# lag (encode starvation), Pi thermals.
 PROFILER = StageProfiler(
     "relay",
-    os.environ.get("VRTK_PROFILE_LABEL", ""),
-    out_dir=os.environ.get("VRTK_PROFILE_DIR", "profiles"),
+    os.environ.get("VRTK_PROFILE_LABEL", AUTO_LABEL),
     meta={"cameras": [s.id for s in CAMERA_SPECS]},
 )
 
@@ -550,30 +552,31 @@ app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
 
 def main() -> None:
+    global PROFILER
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1",
                     help="Bind address. Use 0.0.0.0 for LAN access.")
     ap.add_argument("--port", type=int, default=8443)
     ap.add_argument("--ssl-keyfile",  default=None, help="Path to TLS private key (PEM).")
     ap.add_argument("--ssl-certfile", default=None, help="Path to TLS cert chain (PEM).")
-    ap.add_argument("--profile-label", default=os.environ.get("VRTK_PROFILE_LABEL", ""),
-                    help="Tag this run and write per-second stage/backpressure "
-                         "JSONL to --profile-dir. Use the SAME label on the "
-                         "teleop config and the web page (?profile=...) so all "
-                         "hops line up. Empty = profiling off.")
-    ap.add_argument("--profile-dir", default=os.environ.get("VRTK_PROFILE_DIR", "profiles"),
-                    help="Directory for profile JSONL files (default: profiles/).")
+    ap.add_argument("--profile-label", default=os.environ.get("VRTK_PROFILE_LABEL", AUTO_LABEL),
+                    help="Run tag for the per-second profiling CSV/JSONL "
+                         "(default: 'auto' — profiling is ON by default on "
+                         "this branch). Pass an empty string to disable.")
+    ap.add_argument("--profile-dir", default=os.environ.get("VRTK_PROFILE_DIR", ""),
+                    help="Directory for profile files "
+                         "(default: ~/vr-teleop-profiles).")
     args = ap.parse_args()
 
-    if args.profile_label:
-        global PROFILER
+    if args.profile_label != PROFILER.label or args.profile_dir:
         PROFILER = StageProfiler(
-            "relay", args.profile_label, out_dir=args.profile_dir,
+            "relay", args.profile_label, out_dir=args.profile_dir or None,
             meta={"cameras": [s.id for s in CAMERA_SPECS],
                   "host_arg": args.host, "port": args.port,
                   "tls": bool(args.ssl_certfile)},
         )
-        logger.info("profiling enabled: label=%r -> %s", args.profile_label, PROFILER.path)
+    if PROFILER.enabled:
+        logger.info("profiling ON: label=%r -> %s (+ .csv)", PROFILER.label, PROFILER.path)
 
     import uvicorn
     uvicorn.run(

@@ -17,23 +17,34 @@ Quest browser ──xr_frame──► relay (Pi) ──xr_frame──► teleop 
 
 ## Quick start — tag every hop with the SAME label
 
-Pick a label per run, e.g. `run7-usb-cams-on`:
+**On this branch profiling is ON by default** (label `auto`). Start the
+relay and teleop exactly as you always do, open the usual page in the
+headset, teleoperate. The files appear in **`~/vr-teleop-profiles/`** on
+each machine that ran a process, updated live once per second:
+
+```
+~/vr-teleop-profiles/<ts>_auto_relay.csv           relay + network
+~/vr-teleop-profiles/<ts>_auto_relay_headset.csv   the Quest's reports
+~/vr-teleop-profiles/<ts>_auto_teleop.csv          IK / robot side
+```
+
+The CSVs open directly in Excel / Google Sheets — one row per second
+(`uptime_s` column). Matching `.jsonl` files sit alongside for the
+drift analyzer. One set of files per process start: restart the
+relay/teleop to begin fresh files for a new experiment.
+
+To *tag* a run instead of `auto` (recommended when comparing
+experiments), use the same label on every hop:
 
 ```bash
-# Pi / relay host:
-vr-teleop-relay --profile-label run7-usb-cams-on          # or VRTK_PROFILE_LABEL=...
-# writes profiles/<ts>_run7-usb-cams-on_relay.jsonl
-
-# teleop process (workstation):
-BiQuestTeleoperatorConfig(..., profile_label="run7-usb-cams-on")
-# or:  VRTK_PROFILE_LABEL=run7-usb-cams-on python examples/teleop_bi_dk1.py
-# writes profiles/<ts>_run7-usb-cams-on_teleop.jsonl
-
-# Quest browser:
-http://localhost:8443/?profile=run7-usb-cams-on
-# the headset has no filesystem — it ships 1 Hz `perf_client` reports over
-# the WS and the RELAY persists them into its own profile file.
+vr-teleop-relay --profile-label run7-cams-off              # Pi / relay host
+VRTK_PROFILE_LABEL=run7-cams-off python examples/teleop_bi_dk1.py
+http://<host>:8443/?profile=run7-cams-off                  # Quest browser
 ```
+
+To *disable*: `VRTK_PROFILE_LABEL=""` (relay/teleop) and `?profile=off`
+(page). The headset has no filesystem — it ships 1 Hz `perf_client`
+reports over the WS and the relay persists them (`*_relay_headset.csv`).
 
 Every file starts with a `"type": "meta"` **metadata header**: profile
 label, component, host, platform, git rev, pid, start time, plus
@@ -45,7 +56,7 @@ Reproduce a run's conditions from the header; compare runs by label.
 ## Analyzing
 
 ```bash
-python -m vr_teleop_kit.profiling profiles/*_run7-usb-cams-on_*.jsonl
+python -m vr_teleop_kit.profiling ~/vr-teleop-profiles/*_auto_*.jsonl
 ```
 
 prints a per-component **drift table** — every metric's first-30 s mean

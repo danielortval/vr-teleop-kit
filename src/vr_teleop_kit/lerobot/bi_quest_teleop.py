@@ -261,14 +261,15 @@ class BiQuestTeleoperatorConfig(TeleoperatorConfig):
     # the operator's hand motion resumes with zero delta — no jump.
     rest_ramp_duration_s: float = 2.0
     # ── Profiling (see vr_teleop_kit/profiling.py) ──
-    # Non-empty label enables per-second JSONL instrumentation of this
-    # process: per-stage IK timings (fk / mapper / solve), xr_frame age at
-    # each tick, WS receive rate, and the ik_state publish backlog (the
-    # teleop-side backpressure signal). Use the SAME label on the relay
-    # (--profile-label) and the web page (?profile=...) so all hops share
-    # a timeline. Falls back to the VRTK_PROFILE_LABEL env var; empty = off.
+    # Per-second CSV/JSONL instrumentation of this process: per-stage IK
+    # timings (fk / mapper / solve), xr_frame age at each tick, WS receive
+    # rate, and the ik_state publish backlog (the teleop-side backpressure
+    # signal). ON BY DEFAULT on this (test) branch — label resolution:
+    # this field, else VRTK_PROFILE_LABEL, else "auto". Set
+    # VRTK_PROFILE_LABEL="" to disable. Files land in `profile_dir`
+    # (default: ~/vr-teleop-profiles).
     profile_label: str = ""
-    profile_dir: str = "profiles"
+    profile_dir: str = ""
 
 
 class BiQuestTeleoperator(Teleoperator):
@@ -403,11 +404,13 @@ class BiQuestTeleoperator(Teleoperator):
         self._loop_hz: float | None = None
 
         # ── Profiling ──
-        # No-op when the label is empty; every call below early-returns.
+        # ON by default on this branch ("auto") — see the config docstring.
+        # VRTK_PROFILE_LABEL="" disables; then every call below early-returns.
+        _env_label = os.environ.get("VRTK_PROFILE_LABEL")
         self._prof = StageProfiler(
             "teleop",
-            config.profile_label or os.environ.get("VRTK_PROFILE_LABEL", ""),
-            out_dir=config.profile_dir,
+            config.profile_label or (_env_label if _env_label is not None else "auto"),
+            out_dir=config.profile_dir or None,
             meta={
                 "teleop_id": str(config.id) if config.id is not None else None,
                 "robot": config.robot,

@@ -47,15 +47,18 @@
     + `p95=${st.p95.toFixed(1)} min=${st.min.toFixed(1)} max=${st.max.toFixed(1)} ms `
     + `(one-way≈${(st.p50 / 2).toFixed(1)})`;
 
-  // ---- Per-frame stage profiling (opt-in: ?profile=<label>) ----
+  // ---- Per-frame stage profiling (ON by default on this test branch) ----
   // Headset-side half of the run-tagged profiler (see PROFILING.md). Every
   // XR frame is timed by stage; ws.bufferedAmount (browser-side WS TX
   // backpressure), ik_state inter-arrival (relay→Quest downlink health),
   // WebRTC inbound stats (camera fps / decode / jitter), JS heap and RTT
   // are aggregated and shipped once per second as a `perf_client` message.
   // The browser has no filesystem — the relay writes these into its own
-  // profile JSONL, so all three hops share one timeline under one label.
-  const PROF_LABEL = new URL(location.href).searchParams.get("profile");
+  // profile file (…_relay_headset.csv), so all hops share one timeline.
+  // Default label is "auto" (matches the relay/teleop default) — no URL
+  // param needed. Override with ?profile=<label>; disable with ?profile=off.
+  const _profParam = new URL(location.href).searchParams.get("profile");
+  const PROF_LABEL = (_profParam === "off" || _profParam === "0") ? "" : (_profParam || "auto");
   const PROF_ON = !!PROF_LABEL;
   const _pAgg = () => ({ n: 0, sum: 0, max: -Infinity, min: Infinity });
   const _pPush = (a, v) => {
